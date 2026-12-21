@@ -227,6 +227,7 @@ Deploy Documentation
    - ``DOCS_BUILD_DIR``: directory that contains the built HTML and PDF files. The snippets above set ``${CI_PROJECT_DIR}/docs/_build/``.
    - ``DOCS_DEPLOY_URL_BASE``: base URL printed after deployment. The preview job uses ``$DOCS_PREVIEW_SERVER_URL/<project-path>``. The production job uses ``https://docs.espressif.com/projects/<project-name>``.
    - ``DEPLOY_STABLE``: optionally set this to ``1`` on the production job when a stable release should also be published under ``stable``. For example of a stable release, see https://docs.espressif.com/projects/esp-idf/en/stable/esp32/index.html.
+   - ``DOCS_DEPLOY_DISABLE_DEDUPLICATE``: identical files in the deployment tarball are stored as hard links by default. Set this variable to a non-empty value other than ``0`` to disable deduplication.
 
 4. Add the SSH private key, server host, SSH user, remote directory, and preview URL as CI/CD variables:
 
