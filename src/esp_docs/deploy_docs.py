@@ -17,15 +17,50 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 #
+import functools
 import glob
+import hashlib
 import os
 import os.path
+import posixpath
 import re
 import stat
 import subprocess
 import tarfile
 
 from .util.util import is_stable_version
+
+_HASH_CHUNK_SIZE = 1024 * 1024
+
+
+def _sha256_file(path):
+    """Compute the SHA-256 digest of a file in chunks."""
+    digest = hashlib.sha256()
+    with open(path, 'rb') as stream:
+        for chunk in iter(lambda: stream.read(_HASH_CHUNK_SIZE), b''):
+            digest.update(chunk)
+    return digest.digest()
+
+
+class _HardlinkDeduplicator:
+    """Map identical regular files to their first archive member."""
+
+    def __init__(self):
+        # (size, mode, sha256_digest) -> canonical_arcname
+        self._by_hash = {}
+        self.deduplicated_files = 0
+        self.saved_bytes = 0
+
+    def find_or_register(self, filepath, arcname, size, mode):
+        """Return canonical archive path if duplicate, else register this member and return None."""
+        key = (size, mode, _sha256_file(filepath))
+        canonical = self._by_hash.get(key)
+        if canonical is not None:
+            self.deduplicated_files += 1
+            self.saved_bytes += size
+            return canonical
+        self._by_hash[key] = arcname
+        return None
 
 
 def env(variable, default=None):
@@ -154,63 +189,129 @@ def build_doc_tarball(version, git_ver, build_dir):
     """Make a tar.gz archive of the docs, in the directory structure used to deploy as
     the given version"""
     version_paths = []
-    tarball_path = '{}/{}.tar.gz'.format(build_dir, version)
+    tarball_path = os.path.join(build_dir, '{}.tar.gz'.format(version))
 
     # find all the 'html/' directories under build_dir
-    html_dirs = glob.glob('{}/**/html/'.format(build_dir), recursive=True)
+    html_dirs = sorted(glob.glob('{}/**/html/'.format(build_dir), recursive=True))
     print('Found %d html directories' % len(html_dirs))
 
-    pdfs = glob.glob('{}/**/latex/build/*.pdf'.format(build_dir), recursive=True)
+    pdfs = sorted(glob.glob('{}/**/latex/build/*.pdf'.format(build_dir), recursive=True))
     print('Found %d PDFs in latex directories' % len(pdfs))
-
-    def not_sources_dir(ti):
-        """Filter the _sources directories out of the tarballs"""
-        if ti.name.endswith('/_sources'):
-            return None
-
-        ti.mode |= stat.S_IWGRP  # make everything group-writeable
-        return ti
 
     try:
         os.remove(tarball_path)
     except OSError:
         pass
 
-    with tarfile.open(tarball_path, 'w:gz') as tarball:
-        for html_dir in html_dirs:
-            # html_dir has the form '<ignored>/<language>/<target>/html/'
-            target_dirname = os.path.dirname(os.path.dirname(html_dir))
-            target = os.path.basename(target_dirname)
-            language = os.path.basename(os.path.dirname(target_dirname))
+    disable_deduplication = os.getenv('DOCS_DEPLOY_DISABLE_DEDUPLICATE', '')
+    deduplicator = (
+        _HardlinkDeduplicator() if disable_deduplication in ('', '0') else None
+    )
+    canonical_targets = {}
 
-            # when deploying, we want the top-level directory layout 'language/version/target'
-            archive_path = '{}/{}'.format(language, version)
+    def tar_filter(ti, source_path, archive_path, make_group_writable=True):
+        """Filter out _sources directories and deduplicate identical files with hard links."""
+        if ti.name.endswith('/_sources'):
+            return None
 
-            if target != 'generic':
-                archive_path += '/{}'.format(target)
+        if make_group_writable:
+            ti.mode |= stat.S_IWGRP  # make everything group-writeable
 
-            print("Archiving '{}' as '{}'...".format(html_dir, archive_path))
-            tarball.add(html_dir, archive_path, filter=not_sources_dir)
-            version_paths.append(archive_path)
+        if deduplicator is None:
+            return ti
 
-        for pdf_path in pdfs:
-            # pdf_path has the form '<ignored>/<language>/<target>/latex/build'
-            latex_dirname = os.path.dirname(pdf_path)
-            pdf_filename = os.path.basename(pdf_path)
-            target_dirname = os.path.dirname(os.path.dirname(latex_dirname))
-            target = os.path.basename(target_dirname)
-            language = os.path.basename(os.path.dirname(target_dirname))
+        if ti.islnk():
+            # Flatten filesystem hardlinks directly to the canonical REGTYPE member
+            ti.linkname = canonical_targets.get(ti.linkname, ti.linkname)
+            return ti
 
-            # when deploying, we want the layout 'language/version/target/pdf'
-            archive_path = '{}/{}'.format(language, version)
+        if ti.isreg() and ti.size > 0:
+            rel = posixpath.relpath(ti.name, archive_path)
+            source_root = source_path.rstrip(os.sep) or source_path
+            filepath = (
+                source_root
+                if rel == '.'
+                else os.path.join(source_root, rel.replace('/', os.sep))
+            )
+            canonical = deduplicator.find_or_register(
+                filepath, ti.name, ti.size, ti.mode & 0o7777
+            )
+            if canonical is not None:
+                canonical_targets[ti.name] = canonical
+                ti.type = tarfile.LNKTYPE
+                ti.linkname = canonical
+                ti.size = 0
 
-            if target != 'generic':
-                archive_path += '/{}'.format(target)
+        return ti
 
-            archive_path += '/{}'.format(pdf_filename)
+    try:
+        with tarfile.open(tarball_path, 'w:gz') as tarball:
+            for html_dir in html_dirs:
+                # html_dir has the form '<ignored>/<language>/<target>/html/'
+                target_dirname = os.path.dirname(os.path.dirname(html_dir))
+                target = os.path.basename(target_dirname)
+                language = os.path.basename(os.path.dirname(target_dirname))
 
-            print("Archiving '{}' as '{}'...".format(pdf_path, archive_path))
-            tarball.add(pdf_path, archive_path)
+                # when deploying, we want the top-level directory layout 'language/version/target'
+                archive_path = posixpath.join(language, version)
+
+                if target != 'generic':
+                    archive_path = posixpath.join(archive_path, target)
+
+                print("Archiving '{}' as '{}'...".format(html_dir, archive_path))
+                tarball.add(
+                    html_dir,
+                    archive_path,
+                    filter=functools.partial(
+                        tar_filter,
+                        source_path=html_dir,
+                        archive_path=archive_path,
+                        make_group_writable=True,
+                    ),
+                )
+                version_paths.append(archive_path)
+
+            for pdf_path in pdfs:
+                # pdf_path has the form '<ignored>/<language>/<target>/latex/build'
+                latex_dirname = os.path.dirname(pdf_path)
+                pdf_filename = os.path.basename(pdf_path)
+                target_dirname = os.path.dirname(os.path.dirname(latex_dirname))
+                target = os.path.basename(target_dirname)
+                language = os.path.basename(os.path.dirname(target_dirname))
+
+                # when deploying, we want the layout 'language/version/target/pdf'
+                archive_path = posixpath.join(language, version)
+
+                if target != 'generic':
+                    archive_path = posixpath.join(archive_path, target)
+
+                archive_path = posixpath.join(archive_path, pdf_filename)
+
+                print("Archiving '{}' as '{}'...".format(pdf_path, archive_path))
+                tarball.add(
+                    pdf_path,
+                    archive_path,
+                    filter=functools.partial(
+                        tar_filter,
+                        source_path=pdf_path,
+                        archive_path=archive_path,
+                        make_group_writable=False,
+                    ),
+                )
+    except BaseException:
+        try:
+            os.remove(tarball_path)
+        except OSError:
+            pass
+        raise
+
+    if deduplicator is not None:
+        print(
+            'Deduplicated {} files ({:.2f} MiB saved via hard links)'.format(
+                deduplicator.deduplicated_files,
+                deduplicator.saved_bytes / (1024 * 1024),
+            )
+        )
 
     return (os.path.abspath(tarball_path), version_paths)
 
